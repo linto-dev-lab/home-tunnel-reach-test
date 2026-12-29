@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 mkdir -p out && chmod 777 out
 R=out/results.md
 CF="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32"
-PRIVATE="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 fc00::/7 fe80::/10"
+PRIVATE="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 ::/0"
 PAGE="page only for the home network"
 
 echo "| step | check | result |" > "$R"; echo "| --- | --- | --- |" >> "$R"
@@ -22,8 +22,12 @@ ip netns add device
 ip link add home0 type veth peer name eth0 netns device
 ip addr add 192.168.50.1/24 dev home0 && ip link set home0 up
 ip -n device addr add 192.168.50.2/24 dev eth0 && ip -n device link set eth0 up && ip -n device link set lo up
+# at home, devices also get IPv6 addresses of the same kind as the internet (documentation range here)
+sysctl -qw net.ipv6.conf.home0.disable_ipv6=0
+ip -6 addr add 2001:db8:50::1/64 dev home0 nodad
+ip -n device -6 addr add 2001:db8:50::2/64 dev eth0 nodad
 mkdir -p /srv/device && echo "$PAGE" > /srv/device/index.html
-ip netns exec device python3 -m http.server 80 --directory /srv/device > /dev/null 2>&1 &
+ip netns exec device python3 -m http.server 80 --bind :: --directory /srv/device > /dev/null 2>&1 &
 
 # --- users and keys, made here and gone with the VM
 for u in worker owner; do
@@ -99,6 +103,7 @@ limit="IPAddressDeny=any
 IPAddressAllow=localhost
 IPAddressAllow=$CF"
 probe='{ curl -s -m 5 http://192.168.50.2/ || echo refused; }'
+probe6='curl -s -m 5 "http://[2001:db8:50::2]/" || echo refused'
 net='curl -s -m 15 -o /dev/null -w %{http_code} https://example.com/'
 
 # all four tunnels start now, so that their names are ready before anything is measured
@@ -115,7 +120,7 @@ for state in before after; do
   if [ $state = after ]; then
     printf "${base}AllowUsers owner@192.168.50.* worker\n" > /etc/ssh/sshd_config.d/00-test.conf
     mkdir -p /etc/systemd/system/user-$W.slice.d
-    printf '[Slice]\nIPAddressDeny=%s\n' "$PRIVATE" > /etc/systemd/system/user-$W.slice.d/50-no-lan.conf
+    printf '[Slice]\nIPAddressDeny=%s\nIPAddressAllow=localhost\n' "$PRIVATE" > /etc/systemd/system/user-$W.slice.d/50-no-lan.conf
     systemctl daemon-reload; systemctl restart ssh; loginctl terminate-user worker 2> /dev/null; sleep 2
   fi
   SSHHOST=${NAME[tun-ssh-$state]}; DEVHOST=${NAME[tun-dev-$state]}
@@ -125,6 +130,7 @@ for state in before after; do
   note $state "owner, SSH from the home network" "$(login owner lan)"
   note $state "worker, HTTPS to the internet" "$(login worker tunnel "$net")"
   note $state "B. worker opens the other device" "$(login worker tunnel "$probe")"
+  note $state "B. same, over IPv6" "$(login worker tunnel "$probe6")"
   # a job left running after the connection closes
   login worker tunnel "nohup setsid sh -c 'sleep 3; $probe > /tmp/later-$state 2>&1' > /dev/null 2>&1 & echo started" > /dev/null
   sleep 9; note $state "B. same, from a job left behind after logout" "$(tail -1 /tmp/later-$state)"
