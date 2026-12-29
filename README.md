@@ -7,7 +7,7 @@ Question: **once someone gets past the entrance, how far can they reach inside t
 
 - The VM plays the home server. A network namespace at `192.168.50.2` plays another device at home, with a web page only the home network should see.
 - `cloudflared` quick tunnels (random `trycloudflare.com` names, alive for a few minutes) stand in for a named tunnel. Changing the target of a tunnel stands in for someone editing the route in the dashboard.
-- `worker` is a user without sudo. `admin` is a second user.
+- `worker` is a user without sudo. `owner` stands in for the administrator.
 
 ## What is compared
 
@@ -15,11 +15,13 @@ Question: **once someone gets past the entrance, how far can they reach inside t
 | --- | --- | --- |
 | A. The tunnel is pointed at another home device | no network limit on the `cloudflared` service | `IPAddressDeny=any`, allow only loopback and Cloudflare |
 | B. `worker` is taken over and connects to another home device | no limit on the user | `IPAddressDeny=` private ranges on `user-<uid>.slice` |
-| C. `admin` logs in through the tunnel | allowed | `AllowUsers admin@192.168.50.*` |
+| C. `owner` logs in through the tunnel | allowed | `AllowUsers owner@192.168.50.*` |
 
 ## Criteria, written before the first run
 
-A setting is accepted only if, in **every** run, the unwanted path works before, fails after, and these still work after: SSH as `worker` through the tunnel, SSH as `admin` and `worker` from the home network, and an HTTPS request to the internet from `worker`.
+A setting is accepted only if, in **every** run, the unwanted path works before, fails after, and these still work after: SSH as `worker` through the tunnel, SSH as `owner` and `worker` from the home network, and an HTTPS request to the internet from `worker`.
+
+Run 52510833019 was a trial and is not used: the user name `admin` clashed with a group on the image, one redirect was wrong, and the wait for new tunnel names was too short. The criteria did not change.
 
 ## What this does not show
 

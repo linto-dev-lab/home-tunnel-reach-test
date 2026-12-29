@@ -26,7 +26,7 @@ mkdir -p /srv/device && echo "$PAGE" > /srv/device/index.html
 ip netns exec device python3 -m http.server 80 --directory /srv/device > /dev/null 2>&1 &
 
 # --- users and keys, made here and gone with the VM
-for u in worker admin; do
+for u in worker owner; do
   useradd -m -s /bin/bash $u
   ssh-keygen -q -t ed25519 -N '' -f /root/$u-key
   install -d -m 700 -o $u -g $u /home/$u/.ssh
@@ -34,7 +34,7 @@ for u in worker admin; do
 done
 W=$(id -u worker)
 base='PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n'
-printf "${base}AllowUsers worker admin\n" > /etc/ssh/sshd_config.d/00-test.conf
+printf "${base}AllowUsers worker owner\n" > /etc/ssh/sshd_config.d/00-test.conf
 systemctl restart ssh; sleep 1
 
 unit() { # name target extra
@@ -52,17 +52,16 @@ Restart=on-failure
 RestartSec=5
 $3
 U
-  systemctl daemon-reload; systemctl reset-failed $1 2> /dev/null; systemctl restart $1
-  host=
-  for _ in $(seq 40); do
-    inv=$(systemctl show -p InvocationID --value $1)
-    host=$(journalctl _SYSTEMD_INVOCATION_ID="$inv" --no-pager | grep -oE '[a-z0-9-]+\.trycloudflare\.com' | grep -v '^api\.' | tail -1)
-    journalctl _SYSTEMD_INVOCATION_ID="$inv" --no-pager | grep -q 'Registered tunnel connection' && [ -n "$host" ] && break
-    sleep 2
+}
+address() { # wait for the unit's public name
+  local inv log h
+  for _ in $(seq 30); do
+    inv=$(systemctl show -p InvocationID --value "$1")
+    log=$(journalctl _SYSTEMD_INVOCATION_ID="$inv" --no-pager)
+    h=$(grep -oE '[a-z0-9-]+\.trycloudflare\.com' <<< "$log" | grep -v '^api\.' | tail -1)
+    if [ -n "$h" ] && grep -q 'Registered tunnel connection' <<< "$log"; then echo "$h"; return; fi
+    sleep 1
   done
-  # wait until the new name resolves (ask a public resolver so that a miss is not cached here)
-  for _ in $(seq 40); do dig +short @1.1.1.1 "$host" | grep -q . && break; sleep 2; done
-  sleep 3
 }
 login() { # user host [proxy]
   local o=(-i /root/$1-key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=25 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
@@ -75,38 +74,45 @@ login() { # user host [proxy]
   fi
   echo "$got"
 }
-page() { # open the tunnel's address from the internet side
-  local a; a=$(dig +short @1.1.1.1 "$1" | grep -E '^[0-9.]+$' | head -1)
-  curl -s -m 25 --resolve "$1:443:$a" -o out/body.txt -w '%{http_code}' "https://$1/"; echo " $(grep -c "$PAGE" out/body.txt)"
+page() { # open the tunnel's address from the internet side; retry only while the new name is not ready (000 or 530)
+  local a code
+  for _ in $(seq 12); do
+    rm -f out/body.txt; touch out/body.txt; code=000
+    a=$(dig +short +time=2 +tries=1 @1.1.1.1 "$1" | grep -E '^[0-9.]+$' | head -1)
+    [ -n "$a" ] && code=$(curl -s -m 20 --resolve "$1:443:$a" -o out/body.txt -w '%{http_code}' "https://$1/")
+    case $code in 000|530) sleep 3 ;; *) break ;; esac
+  done
+  echo "$code, seen: $(grep -c "$PAGE" out/body.txt)"
 }
 dig -v > /dev/null 2>&1 || apt-get install -y -qq dnsutils > /dev/null
 
 limit="IPAddressDeny=any
 IPAddressAllow=localhost
 IPAddressAllow=$CF"
-probe='curl -s -m 5 http://192.168.50.2/ || echo refused'
+probe='{ curl -s -m 5 http://192.168.50.2/ || echo refused; }'
 net='curl -s -m 15 -o /dev/null -w %{http_code} https://example.com/'
 
 for state in before after; do
   if [ $state = after ]; then
     x="$limit"
-    printf "${base}AllowUsers admin@192.168.50.* worker\n" > /etc/ssh/sshd_config.d/00-test.conf
+    printf "${base}AllowUsers owner@192.168.50.* worker\n" > /etc/ssh/sshd_config.d/00-test.conf
     mkdir -p /etc/systemd/system/user-$W.slice.d
     printf '[Slice]\nIPAddressDeny=%s\n' "$PRIVATE" > /etc/systemd/system/user-$W.slice.d/50-no-lan.conf
     systemctl daemon-reload; systemctl restart ssh; loginctl terminate-user worker 2> /dev/null; sleep 2
   else x=""; fi
-  unit tun-ssh ssh://localhost:22 "$x"; SSHHOST=$host
+  unit tun-ssh ssh://localhost:22 "$x"; unit tun-dev http://192.168.50.2:80 "$x"
+  systemctl daemon-reload; systemctl restart tun-ssh tun-dev
+  SSHHOST=$(address tun-ssh); DEVHOST=$(address tun-dev); sleep 8
   note $state "worker, SSH through the tunnel" "$(login worker tunnel)"
-  note $state "C. admin, SSH through the tunnel" "$(login admin tunnel)"
+  note $state "C. owner, SSH through the tunnel" "$(login owner tunnel)"
   note $state "worker, SSH from the home network" "$(login worker lan)"
-  note $state "admin, SSH from the home network" "$(login admin lan)"
+  note $state "owner, SSH from the home network" "$(login owner lan)"
   note $state "worker, HTTPS to the internet" "$(login worker tunnel "$net")"
   note $state "B. worker opens the other device" "$(login worker tunnel "$probe")"
   # a job left running after the connection closes
-  login worker tunnel "nohup setsid sh -c 'sleep 6; $probe > /tmp/later-$state 2>&1' > /dev/null 2>&1 & echo started" > /dev/null
-  sleep 14; note $state "B. same, from a job left behind after logout" "$(tail -1 /tmp/later-$state)"
-  unit tun-dev http://192.168.50.2:80 "$x"
-  note $state "A. tunnel pointed at the other device: HTTP status and page seen (1) or not (0)" "$(page "$host")"
+  login worker tunnel "nohup setsid sh -c 'sleep 3; $probe > /tmp/later-$state 2>&1' > /dev/null 2>&1 & echo started" > /dev/null
+  sleep 9; note $state "B. same, from a job left behind after logout" "$(tail -1 /tmp/later-$state)"
+  note $state "A. tunnel pointed at the other device: HTTP status, page seen (1) or not (0)" "$(page "$DEVHOST")"
   journalctl -u tun-dev -u tun-ssh --no-pager | grep -E 'ERR|WRN' | sed -E 's/^.*cloudflared\[[0-9]+\]: //' | tail -8 > out/tunnel-errors-$state.txt
   systemctl stop tun-dev tun-ssh
 done
