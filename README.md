@@ -27,6 +27,21 @@ Run 52510833019 was a trial and is not used: the user name `admin` clashed with 
 
 A blocked tunnel shows as `000` (no answer within 12 seconds) because the kernel drops the packets silently.
 
+## Result (run 52529321596, 2026-12-29)
+
+All six machines (three x86_64, three arm64) met the criteria.
+
+| Check | Before | After |
+| --- | --- | --- |
+| A. Tunnel pointed at the other device, opened from the internet | page shown | no answer |
+| B. `worker` opens the other device, also from a job left after logout | page shown | refused |
+| C. `owner`, SSH through the tunnel | logged in | permission denied |
+| `worker`, SSH through the tunnel | logged in | logged in |
+| `owner` and `worker`, SSH from the home network | logged in | logged in |
+| `worker`, HTTPS to the internet | 200 | 200 |
+
+Raw files: [results/52529321596](results/52529321596).
+
 ## What this does not show
 
 - Cloudflare Access (who may enter) is not part of this test.
