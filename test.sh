@@ -66,21 +66,28 @@ address() { # wait for the unit's public name
 login() { # user host [proxy]
   local o=(-i /root/$1-key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=25 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
   if [ "$2" = tunnel ]; then
-    for _ in 1 2 3; do
-      got=$(ssh "${o[@]}" -o ProxyCommand="cloudflared access ssh --hostname $SSHHOST" $1@$SSHHOST "${3:-whoami}" 2>&1 | tail -1); case "$got" in *"bad handshake"*|*"no such host"*|*"lookup"*) sleep 5 ;; *) break ;; esac
+    for _ in 1 2 3 4 5; do
+      got=$(ssh "${o[@]}" -o ProxyCommand="cloudflared access ssh --hostname $SSHHOST" $1@$SSHHOST "${3:-whoami}" 2>&1 | tail -1); case "$got" in *"bad handshake"*) sleep 3 ;; *) break ;; esac
     done
   else
     got=$(ip netns exec device ssh "${o[@]}" $1@192.168.50.1 "${3:-whoami}" 2>&1 | tail -1)
   fi
   echo "$got"
 }
-page() { # open the tunnel's address from the internet side; retry only while the new name is not ready (000 or 530)
-  local a code
-  for _ in $(seq 12); do
-    rm -f out/body.txt; touch out/body.txt; code=000
+ready() { # new names take a while to appear; fix them in /etc/hosts so that a miss is never cached here
+  local a
+  for _ in $(seq 60); do
     a=$(dig +short +time=2 +tries=1 @1.1.1.1 "$1" | grep -E '^[0-9.]+$' | head -1)
-    [ -n "$a" ] && code=$(curl -s -m 20 --resolve "$1:443:$a" -o out/body.txt -w '%{http_code}' "https://$1/")
-    case $code in 000|530) sleep 3 ;; *) break ;; esac
+    [ -n "$a" ] && { echo "$a $1" >> /etc/hosts; return; }
+    sleep 1
+  done
+}
+page() { # open the tunnel's address from the internet side; 530 means Cloudflare does not know the new name yet
+  local code
+  for _ in $(seq 8); do
+    rm -f out/body.txt; touch out/body.txt
+    code=$(curl -s -m 12 -o out/body.txt -w '%{http_code}' "https://$1/")
+    [ "$code" = 530 ] || break; sleep 2
   done
   echo "$code, seen: $(grep -c "$PAGE" out/body.txt)"
 }
@@ -102,7 +109,8 @@ for state in before after; do
   else x=""; fi
   unit tun-ssh ssh://localhost:22 "$x"; unit tun-dev http://192.168.50.2:80 "$x"
   systemctl daemon-reload; systemctl restart tun-ssh tun-dev
-  SSHHOST=$(address tun-ssh); DEVHOST=$(address tun-dev); sleep 8
+  SSHHOST=$(address tun-ssh); DEVHOST=$(address tun-dev)
+  ready "$SSHHOST"; ready "$DEVHOST"
   note $state "worker, SSH through the tunnel" "$(login worker tunnel)"
   note $state "C. owner, SSH through the tunnel" "$(login owner tunnel)"
   note $state "worker, SSH from the home network" "$(login worker lan)"
