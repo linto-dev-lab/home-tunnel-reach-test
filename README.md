@@ -21,7 +21,7 @@ Question: **once someone gets past the entrance, how far can they reach inside t
 
 A setting is accepted only if, in **every** run, the unwanted path works before, fails after, and these still work after: SSH as `worker` through the tunnel, SSH as `owner` and `worker` from the home network, and an HTTPS request to the internet from `worker`.
 
-Run 52511387695 is not used either: some tunnel names could not be looked up yet, so a few SSH checks failed for a reason unrelated to the settings. Names are now fixed in `/etc/hosts` once a public resolver knows them.
+Runs 52511387695 and 52528008632 are not used either: account-less tunnel names can take minutes to appear, and an early lookup left a cached "no such name", so checks failed for a reason unrelated to the settings. Now all tunnels start first, and nothing is measured until the zone's own DNS servers know every name. If a name never appears, the machine fails instead of reporting a result.
 
 Run 52510833019 was a trial and is not used: the user name `admin` clashed with a group on the image, one redirect was wrong, and the wait for new tunnel names was too short. The criteria did not change.
 

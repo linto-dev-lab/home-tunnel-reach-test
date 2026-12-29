@@ -74,13 +74,14 @@ login() { # user host [proxy]
   fi
   echo "$got"
 }
-ready() { # new names take a while to appear; fix them in /etc/hosts so that a miss is never cached here
-  local a
-  for _ in $(seq 60); do
-    a=$(dig +short +time=2 +tries=1 @1.1.1.1 "$1" | grep -E '^[0-9.]+$' | head -1)
-    [ -n "$a" ] && { echo "$a $1" >> /etc/hosts; return; }
-    sleep 1
+ready() { # A new name can take minutes to appear. Ask the zone's own servers, which never cache a miss, then fix it in /etc/hosts.
+  local a t=$SECONDS
+  while [ $((SECONDS - t)) -lt 420 ]; do
+    a=$(dig +short +time=2 +tries=1 @"$NS" "$1" A | grep -E '^[0-9.]+$' | head -1)
+    [ -n "$a" ] && { echo "$a $1" >> /etc/hosts; echo "name ready after $((SECONDS - t)) s"; return; }
+    sleep 3
   done
+  echo "a tunnel name never appeared; this run cannot be used" >&2; exit 1
 }
 page() { # open the tunnel's address from the internet side; 530 means Cloudflare does not know the new name yet
   local code
@@ -92,6 +93,7 @@ page() { # open the tunnel's address from the internet side; 530 means Cloudflar
   echo "$code, seen: $(grep -c "$PAGE" out/body.txt)"
 }
 dig -v > /dev/null 2>&1 || apt-get install -y -qq dnsutils > /dev/null
+NS=$(dig +short NS trycloudflare.com | head -1)
 
 limit="IPAddressDeny=any
 IPAddressAllow=localhost
@@ -99,18 +101,24 @@ IPAddressAllow=$CF"
 probe='{ curl -s -m 5 http://192.168.50.2/ || echo refused; }'
 net='curl -s -m 15 -o /dev/null -w %{http_code} https://example.com/'
 
+# all four tunnels start now, so that their names are ready before anything is measured
+for state in before after; do
+  [ $state = after ] && x="$limit" || x=""
+  unit tun-ssh-$state ssh://localhost:22 "$x"; unit tun-dev-$state http://192.168.50.2:80 "$x"
+done
+systemctl daemon-reload; systemctl start tun-{ssh,dev}-{before,after}
+declare -A NAME
+for t in tun-{ssh,dev}-{before,after}; do NAME[$t]=$(address $t); [ -n "${NAME[$t]}" ] || { echo "$t did not start" >&2; exit 1; }; done
+for t in "${!NAME[@]}"; do ready "${NAME[$t]}"; done
+
 for state in before after; do
   if [ $state = after ]; then
-    x="$limit"
     printf "${base}AllowUsers owner@192.168.50.* worker\n" > /etc/ssh/sshd_config.d/00-test.conf
     mkdir -p /etc/systemd/system/user-$W.slice.d
     printf '[Slice]\nIPAddressDeny=%s\n' "$PRIVATE" > /etc/systemd/system/user-$W.slice.d/50-no-lan.conf
     systemctl daemon-reload; systemctl restart ssh; loginctl terminate-user worker 2> /dev/null; sleep 2
-  else x=""; fi
-  unit tun-ssh ssh://localhost:22 "$x"; unit tun-dev http://192.168.50.2:80 "$x"
-  systemctl daemon-reload; systemctl restart tun-ssh tun-dev
-  SSHHOST=$(address tun-ssh); DEVHOST=$(address tun-dev)
-  ready "$SSHHOST"; ready "$DEVHOST"
+  fi
+  SSHHOST=${NAME[tun-ssh-$state]}; DEVHOST=${NAME[tun-dev-$state]}
   note $state "worker, SSH through the tunnel" "$(login worker tunnel)"
   note $state "C. owner, SSH through the tunnel" "$(login owner tunnel)"
   note $state "worker, SSH from the home network" "$(login worker lan)"
@@ -121,8 +129,7 @@ for state in before after; do
   login worker tunnel "nohup setsid sh -c 'sleep 3; $probe > /tmp/later-$state 2>&1' > /dev/null 2>&1 & echo started" > /dev/null
   sleep 9; note $state "B. same, from a job left behind after logout" "$(tail -1 /tmp/later-$state)"
   note $state "A. tunnel pointed at the other device: HTTP status, page seen (1) or not (0)" "$(page "$DEVHOST")"
-  journalctl -u tun-dev -u tun-ssh --no-pager | grep -E 'ERR|WRN' | sed -E 's/^.*cloudflared\[[0-9]+\]: //' | tail -8 > out/tunnel-errors-$state.txt
-  systemctl stop tun-dev tun-ssh
+  journalctl -u tun-dev-$state -u tun-ssh-$state --no-pager | grep -E 'ERR|WRN' | sed -E 's/^.*cloudflared\[[0-9]+\]: //' | tail -8 > out/tunnel-errors-$state.txt
 done
 rm -f out/body.txt
 cat out/env.txt
